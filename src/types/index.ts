@@ -31,12 +31,12 @@ export interface SlotObject {
 }
 
 export interface FormValues {
-  reasonForVisit: string; // Type of Visit (service selection)
-  reasonForVisitDetail: string; // Reason for Visit (custom field detail)
+  reasonForVisit: string; // Reason for Appointment (service selection)
+  reasonForVisitDetail?: string; // Optional/legacy
   provider: string;
   date: string;
   time: string;
-  patientType: string; // Auto-set based on reason for visit, not shown in UI
+  patientType: string; // Auto-set based on reason for visit, user can override
   firstName: string;
   lastName: string;
   mobile: string;

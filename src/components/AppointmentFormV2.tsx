@@ -5,9 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from "lucide-react";
-import DatePicker, {
-  ReactDatePickerCustomHeaderProps,
-} from "react-datepicker";
+import DatePicker, { ReactDatePickerCustomHeaderProps } from "react-datepicker";
 import moment from "moment";
 import "moment-timezone";
 import "react-datepicker/dist/react-datepicker.css";
@@ -17,7 +15,7 @@ import { useFormik } from "formik";
 import * as Yup from "yup";
 import PhoneInput from "react-phone-number-input";
 import "react-phone-number-input/style.css";
-import { isValidPhoneNumber } from "libphonenumber-js";
+import { CountryCode, getExampleNumber, isValidPhoneNumber } from "libphonenumber-js";
 import {
   fetchBookingOptions,
   fetchBookingAvailability,
@@ -28,20 +26,31 @@ import {
 import { ErrorText } from "./ErrorText";
 import {
   patientTypeMap,
-  LOCATION_ID, FORM_ID, BOOKING_LOCATION_ID,
+  patientType as patientTypeOptions,
+  LOCATION_ID,
+  FORM_ID,
+  BOOKING_LOCATION_ID,
   getPageSlug,
   CUSTOM_FIELD_IDS,
   createDynamicServiceProviders,
   BOOKING_TIMEZONE,
   SERVICE_OF_INTEREST_MAP,
-  VISIT_TYPE_PICKLIST_MAPPING, SERVICE_LABEL_TO_API_NAME,
+  VISIT_TYPE_PICKLIST_MAPPING,
+  VISIT_TYPE_NEW_MAPPING,
+  VISIT_TYPE_OLD_MAPPING,
+  SERVICE_OLD_MAP,
+  NEW_OR_CURRENT_PATIENT_MAPPING,
+  SERVICE_LABEL_TO_API_NAME,
   DEFAULT_FIELD_VALUES,
   BRAND_FIELD_VALUES,
-  APPOINTMENT_BOOK_CATEGORY_ID
+  SERVICE_CATEGORY_IDS,
+  SERVICE_TO_PROVIDER_MAP,
+  FIRST_AVAILABLE_PROVIDER,
+  REASON_FOR_VISIT_TO_GHL_MAPPING,
+  REASON_FOR_APPOINTMENT_TO_GHL_MAPPING,
+  REASON_FOR_APPOINTMENT_OPTIONS,
+  DISPLAY_LABEL_TO_SERVICE_ID,
 } from "../utils/constants";
-import {
-  getCustomFields,
-} from "../utils/ghlApi";
 import {
   addContactNote,
   getContactById,
@@ -55,28 +64,43 @@ import {
   SlotObject,
   DropdownProps,
 } from "../types";
+import examples from "libphonenumber-js/mobile/examples";
+
+  const DEFAULT_PHONE_COUNTRY: CountryCode = "AU";
+
+  const getPhonePlaceholder = (
+    country: CountryCode = DEFAULT_PHONE_COUNTRY
+  ) => {
+    const example = getExampleNumber(country, examples);
+    return example ? `${example.formatNational()} *` : "Phone*";
+  };
 
 const AppointmentFormV2: React.FC = () => {
   // State for API data
   const [services, setServices] = useState<any[]>([]);
   const [staff, setStaff] = useState<any[]>([]);
-
-
+  const [phoneCountry, setPhoneCountry] = useState<CountryCode>(DEFAULT_PHONE_COUNTRY);
   // Function to get providers dynamically based on selected service
   const getProvidersForService = (serviceName: string): string[] => {
-    // Try to find service by exact name match first (using actual API service names)
-    let service = services.find((s) => s.name === serviceName);
+    // Map display name to visit type picklist value using VISIT_TYPE_PICKLIST_MAPPING
+    const visitTypeValue =
+      VISIT_TYPE_PICKLIST_MAPPING[serviceName] || serviceName;
 
-    // If not found, try by display name mapping
+    // Map display name to API service name using SERVICE_LABEL_TO_API_NAME
+    const apiServiceNameFromLabel =
+      SERVICE_LABEL_TO_API_NAME[serviceName] || serviceName;
+
+    // Try to find service by visit type value first
+    let service = services.find((s) => s.name === visitTypeValue);
+
+    // If not found, try by API service name from label
     if (!service) {
-      const apiServiceName = SERVICE_LABEL_TO_API_NAME[serviceName] || serviceName;
-      service = services.find((s) => s.name === apiServiceName);
+      service = services.find((s) => s.name === apiServiceNameFromLabel);
     }
 
-    // If still not found, try by visit type mapping
+    // If still not found, try by original display name
     if (!service) {
-      const visitTypeValue = VISIT_TYPE_PICKLIST_MAPPING[serviceName] || serviceName;
-      service = services.find((s) => s.name === visitTypeValue);
+      service = services.find((s) => s.name === serviceName);
     }
 
     // If still not found, try partial match
@@ -88,21 +112,35 @@ const AppointmentFormV2: React.FC = () => {
       );
     }
 
-    if (!service || !service.staff) {
-      console.log("Service not found or no staff:", {
-        serviceName,
-        services: services.map((s) => s.name),
-      });
-      return [];
+    if (!service || !service.staff || service.staff.length === 0) {
+      return (
+        SERVICE_TO_PROVIDER_MAP[serviceName] ||
+        SERVICE_TO_PROVIDER_MAP[apiServiceNameFromLabel] ||
+        SERVICE_TO_PROVIDER_MAP[visitTypeValue] ||
+        []
+      );
     }
 
-    console.log("Found service:", {
-      serviceName,
-      foundService: service.name,
-      staff: service.staff,
-    });
     return service.staff.map((staff: any) => staff.id);
   };
+
+  // Preferred provider display order: Furlan, then Tashmita, then Andre.
+  const PROVIDER_PRIORITY_TOKENS = ["furlan", "tashmita", "andre"];
+  const getProviderPriority = (name = ""): number => {
+    const normalized = name.toLowerCase().replace(/\./g, "").trim();
+    const index = PROVIDER_PRIORITY_TOKENS.findIndex((token) =>
+      normalized.includes(token),
+    );
+    return index === -1 ? Number.MAX_SAFE_INTEGER : index;
+  };
+  const sortProvidersByPriority = (providersList: any[]): any[] =>
+    [...providersList].sort((a, b) => {
+      const priorityA = getProviderPriority(a.name || "");
+      const priorityB = getProviderPriority(b.name || "");
+      if (priorityA !== priorityB) return priorityA - priorityB;
+      return (a.name || "").localeCompare(b.name || "");
+    });
+
   const [loading, setLoading] = useState<LoadingState>({
     services: false,
     availability: false,
@@ -113,12 +151,12 @@ const AppointmentFormV2: React.FC = () => {
   const [selectedSlot, setSelectedSlot] = useState<any>(null);
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
+  const [isFindingFirstAvailable, setIsFindingFirstAvailable] = useState(false);
   const [formData, setFormData] = useState<FormData>({
     serviceId: "",
     staffId: "",
     locationId: "",
   });
-  const [reasonForVisitOptions, setReasonForVisitOptions] = useState<string[]>([]);
   const [calendarKey, setCalendarKey] = useState(0);
   const [calendarMonth, setCalendarMonth] = useState(() => {
     const now = new Date();
@@ -132,7 +170,8 @@ const AppointmentFormV2: React.FC = () => {
   const [staffDirectory, setStaffDirectory] = useState<Record<string, any>>({});
   const [currentPageSlug, setCurrentPageSlug] = useState("");
 
-  const PRIMARY_SOURCE_FIELD_ID = CUSTOM_FIELD_IDS.PRIMARY_MARKETING_PROGRAM_LOCKED;
+  const PRIMARY_SOURCE_FIELD_ID =
+    CUSTOM_FIELD_IDS.PRIMARY_MARKETING_PROGRAM_LOCKED;
   const PRIMARY_SOURCE_FIELD_KEY = "contact.primary_source";
   const [dateOfBirth, setDateOfBirth] = useState<Date | null>(null);
   const [, setIsMobileScreen] = useState(false);
@@ -148,7 +187,11 @@ const AppointmentFormV2: React.FC = () => {
     return () => window.removeEventListener("resize", checkScreenSize);
   }, []);
 
-  const detectWebsiteType = (): "smile-docs" | "dentique" | "smile-deals" | "SDL" => {
+  const detectWebsiteType = ():
+    | "smile-docs"
+    | "dentique"
+    | "smile-deals"
+    | "SDL" => {
     const hostname = window.location.hostname.toLowerCase();
     const SD_DOMAINS = ["www.smiledocs.com.au", "smiledocs.com.au"];
     const DR_FURLAN_DOMAINS = ["drfurlan.smiledocs.com.au"];
@@ -167,7 +210,7 @@ const AppointmentFormV2: React.FC = () => {
     if (SD_DOMAINS.some((domain) => hostname.includes(domain))) {
       return "smile-docs";
     }
-    return "smile-docs"; // Default
+    return "SDL"; // Default - Smile Deals Landing form
   };
 
   // Brand detection state
@@ -182,16 +225,12 @@ const AppointmentFormV2: React.FC = () => {
     // Simple usage to avoid TypeScript error
   }, []);
   useEffect(() => {
-    document.documentElement.style.setProperty(
-      "--primary-color",
-      "#1EBDB9",
-    );
+    document.documentElement.style.setProperty("--primary-color", "#1EBDB9");
     document.documentElement.style.setProperty(
       "--darker-primary-color",
       "#355A71",
     );
   }, [isSmileDocWebsite]);
-
 
   // Listen for reset event from WordPress when offcanvas opens
   useEffect(() => {
@@ -202,9 +241,6 @@ const AppointmentFormV2: React.FC = () => {
           ...initialValues,
         },
       });
-
-      // Reload custom fields after reset
-      loadCustomFields();
 
       // Reset all state variables
       setSelectedSlot(null);
@@ -223,7 +259,6 @@ const AppointmentFormV2: React.FC = () => {
       setCalendarKey((k) => k + 1);
       setDateOfBirth(null);
       setError(null);
-      setReasonForVisitOptions([]);
     };
 
     // Listen for custom event from WordPress
@@ -282,13 +317,11 @@ const AppointmentFormV2: React.FC = () => {
     touched,
     disabledText = "",
   }: DropdownProps & { formik: any }) => {
-
     const shouldHideOption = (opt: string): boolean => {
       if (!opt) return false;
       const upper = String(opt).toUpperCase();
       return (
-        (upper.includes("OPTIONS") &&
-          !upper.includes("OPTIONS FOR TREATMENT"))
+        upper.includes("OPTIONS") && !upper.includes("OPTIONS FOR TREATMENT")
       );
     };
     const isDisabledOption = (opt: string): boolean => {
@@ -313,9 +346,10 @@ const AppointmentFormV2: React.FC = () => {
             className={`!w-full !px-[12px] !py-[5px] md:!py-[7px] !text-[12px] sm:!text-[14px] !border !rounded-[5px] md:!rounded-[7px]
                 !focus:outline-none !focus:ring-1 !flex !items-center !justify-between
                 !font-inter !transition-colors
-              ${touched && error
-                ? "!bg-white !border-red-500 !focus:ring-red-500 !focus:border-red-500 !cursor-pointer"
-                : "!bg-white !border-[#E5EDEF] !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF] !cursor-pointer"
+              ${
+                touched && error
+                  ? "!bg-white !border-red-500 !focus:ring-red-500 !focus:border-red-500 !cursor-pointer"
+                  : "!bg-white !border-[#E5EDEF] !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF] !cursor-pointer"
               }`}
           >
             <span
@@ -352,13 +386,15 @@ const AppointmentFormV2: React.FC = () => {
                       }}
                       className={`!w-full !px-[12px] sm:!px-[14px] !py-[5px] md:!py-[7px] !flex !items-center 
                         !text-[14px] sm:!text-[14px]  text-font  !transition-colors !text-left !font-inter 
-                        ${disabled
-                          ? "!text-gray-500 !bg-gray-50 !cursor-default"
-                          : "!text-[#2E495C] !hover:bg-[#f5f7fa] !focus:bg-[#f0f4f8] !cursor-pointer"
+                        ${
+                          disabled
+                            ? "!text-gray-500 !bg-gray-50 !cursor-default"
+                            : "!text-[#2E495C] !hover:bg-[#f5f7fa] !focus:bg-[#f0f4f8] !cursor-pointer"
                         }
-                        ${value === option && !disabled
-                          ? "!bg-[#2E495C]/10 !border-l-2 !border-l-[#808080] !font-semibold"
-                          : ""
+                        ${
+                          value === option && !disabled
+                            ? "!bg-[#2E495C]/10 !border-l-2 !border-l-[#808080] !font-semibold"
+                            : ""
                         }`}
                       style={{
                         cursor: disabled ? "default" : "pointer",
@@ -379,8 +415,10 @@ const AppointmentFormV2: React.FC = () => {
 
   // Validation schema
   const validationSchema = Yup.object({
-    reasonForVisit: Yup.string().required("Please select a type of visit"),
-    reasonForVisitDetail: Yup.string().required("Please select a reason for visit"),
+    reasonForVisit: Yup.string().required(
+      "Please select a reason for appointment",
+    ),
+    patientType: Yup.string().required("Please select a patient type"),
     provider: Yup.string().required("Please select a provider"),
     date: Yup.string().required("Please select a date"),
     time: Yup.string().required("Please select a time"),
@@ -413,7 +451,7 @@ const AppointmentFormV2: React.FC = () => {
       .required("Date of Birth is required")
       .test("is-valid-date", "Date of Birth is invalid", (value) => {
         if (!value) return false;
-        const date = moment(value, "MM/DD/YYYY", true);
+        const date = moment(value, "DD/MM/YYYY", true);
         return date.isValid();
       })
       .test(
@@ -421,7 +459,7 @@ const AppointmentFormV2: React.FC = () => {
         "Date of Birth cannot be in the future",
         (value) => {
           if (!value) return true;
-          const date = moment(value, "MM/DD/YYYY", true);
+          const date = moment(value, "DD/MM/YYYY", true);
           if (!date.isValid()) return true;
           return !date.isAfter(moment(), "day");
         },
@@ -437,7 +475,6 @@ const AppointmentFormV2: React.FC = () => {
 
   const initialValues: FormValues = {
     reasonForVisit: "",
-    reasonForVisitDetail: "",
     provider: "",
     date: "",
     time: "",
@@ -455,13 +492,13 @@ const AppointmentFormV2: React.FC = () => {
 
   const scrollToAllErrors = (errors: Record<string, string>) => {
     const fieldOrder = [
+      "patientType",
       "firstName",
       "lastName",
       "email",
       "mobile",
       "dateOfBirth",
       "reasonForVisit",
-      "reasonForVisitDetail",
       "provider",
       "date",
       "time",
@@ -474,7 +511,7 @@ const AppointmentFormV2: React.FC = () => {
       if (errors[fieldName]) {
         let element: Element | null = null;
 
-        if (fieldName === "reasonForVisit" || fieldName === "reasonForVisitDetail") {
+        if (fieldName === "reasonForVisit") {
           const wrapper = wrapperRefs.current[fieldName];
           if (wrapper) {
             element = wrapper.querySelector('button[type="button"]');
@@ -483,10 +520,11 @@ const AppointmentFormV2: React.FC = () => {
             const buttons = document.querySelectorAll('button[type="button"]');
             for (const btn of buttons) {
               const span = btn.querySelector("span");
-              if (span && (
-                span.textContent?.includes("Type of Visit") ||
-                span.textContent?.includes("Reason for Visit")
-              )) {
+              if (
+                span &&
+                (span.textContent?.includes("Reason for Appointment") ||
+                  span.textContent?.includes("Reason for Visit"))
+              ) {
                 element = btn;
                 break;
               }
@@ -617,35 +655,42 @@ const AppointmentFormV2: React.FC = () => {
           moment(slotStart).add(60, "minutes").toISOString();
 
         const appointmentMoment = moment(slotStart).tz(BOOKING_TIMEZONE);
-        console.log(
-          "🚀 ~ AppointmentFormV2 ~ appointmentMoment:",
-          appointmentMoment,
-        );
-        const visitDateUS = appointmentMoment.format("MM-DD-YYYY");
+        const visitDateUS = appointmentMoment.format("DD-MM-YYYY");
         const visitTimeUS = appointmentMoment.format("hh:mm A");
         const appointmentDateTimeUS =
-          appointmentMoment.format("MM-DD-YYYY hh:mm A");
+          appointmentMoment.format("DD-MM-YYYY hh:mm A");
         const formSubmissionUS = moment()
           .tz(BOOKING_TIMEZONE)
-          .format("MM-DD-YYYY hh:mm A");
+          .format("DD-MM-YYYY hh:mm A");
 
         const pageSlug = getPageSlug()?.trim();
         // Use detected brand for lead source and referral
         const brandName =
           detectedBrand === "dentique"
-            ? " "
+            ? "Dentique"
             : detectedBrand === "smile-docs"
-              ? "SD"
+              ? "Smile Docs®"
               : detectedBrand === "SDL"
-                ? "SDL"
-                : "Smile Deals";
-        const leadSource = `${brandName} Website Booking`; // From curl example
-        // const leadMedum = `${brandName} Website Booking`; // From curl example
+                ? "Smile Docs Landing"
+                : "Smile Deals"; // <-- Updated from "SDL"
+
+        // Updated to conditionally add the brand name for Smile Docs and Smile Deals, but keep NSS as "Website Booking"
+        const leadSource =
+          brandName === "Dentique"
+            ? "Website Booking"
+            : `${brandName} Website Booking`;
+        const leadMedum =
+          brandName === "Dentique"
+            ? "Website Booking"
+            : `${brandName} Website Booking`;
         const medium = "Organic";
-        const referralSource = `${brandName} online Appointment`;
+        const referralSource =
+          brandName === "Dentique"
+            ? "Online Appointment"
+            : `${brandName} Online Appointment`;
         // const bookingWidget = "NSS Booking Widget";
         const formattedAppointmentDateTime = appointmentDateTimeUS
-          ? moment(appointmentDateTimeUS).format("MMMM, DD, YYYY hh:mm A")
+          ? moment(appointmentDateTimeUS).format("DD, MMM, YYYY hh:mm A")
           : appointmentDateTimeUS;
         // Use detected brand for labels
         const pageNamePrefix = brandName;
@@ -661,20 +706,27 @@ const AppointmentFormV2: React.FC = () => {
         if (detectedBrand === "smile-docs") {
           const basePath = "/cosmetic-dentists/neutral-bay/dr-caroline-downing";
           if (cleaned.startsWith(basePath.replace(/^\//, ""))) {
-            cleaned = cleaned.replace(basePath.replace(/^\//, ""), "").replace(/^\//, "");
+            cleaned = cleaned
+              .replace(basePath.replace(/^\//, ""), "")
+              .replace(/^\//, "");
           }
         }
         if (detectedBrand === "SDL") {
           const basePath = "/cosmetic-dentists/neutral-bay/dr-camelia-furlan";
           if (cleaned.startsWith(basePath.replace(/^\//, ""))) {
-            cleaned = cleaned.replace(basePath.replace(/^\//, ""), "").replace(/^\//, "");
+            cleaned = cleaned
+              .replace(basePath.replace(/^\//, ""), "")
+              .replace(/^\//, "");
           }
         }
 
         const segments = cleaned.split("/").filter(Boolean);
 
         let pageSegment = "home";
-        if (segments.length === 0 || (segments.length === 1 && segments[0] === "")) {
+        if (
+          segments.length === 0 ||
+          (segments.length === 1 && segments[0] === "")
+        ) {
           pageSegment = "home";
         } else {
           pageSegment = segments[segments.length - 1];
@@ -684,36 +736,42 @@ const AppointmentFormV2: React.FC = () => {
           pageSegment === "home"
             ? "Home"
             : pageSegment
-              .split("-")
-              .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-              .join(" ");
+                .split("-")
+                .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+                .join(" ");
         const pageName = `${pageNamePrefix} ${formattedPageName} Page`;
-        const brandValues = BRAND_FIELD_VALUES[detectedBrand as keyof typeof BRAND_FIELD_VALUES] || BRAND_FIELD_VALUES["smile-docs"];
+        const brandValues =
+          BRAND_FIELD_VALUES[
+            detectedBrand as keyof typeof BRAND_FIELD_VALUES
+          ] || BRAND_FIELD_VALUES["smile-docs"];
         const primarySourceValue = brandValues.PRIMARY_MARKETING_PROGRAM_LOCKED;
 
         const patientTypeShort =
           patientTypeMap[values.patientType] || values.patientType || "NP";
         const brandLabel = brandName;
-        const appointmentTitle = `${values.firstName} ${values.lastName} - ${brandLabel} ${patientTypeShort}`;
-
+        const appointmentTitle = `${values.firstName} ${values.lastName} - ${brandLabel !== "Dentique" ? brandLabel + " " : ""}${patientTypeShort}`;
         const sessionId = "0fc060c8-8a01-4955-b4e5-d48c222a3e5d";
         const bookingPayload = {
           appointmentTitle,
-          "locationId": LOCATION_ID,
-          "formData": {
-            "source": leadSource,
-            "SFTeiS6O27c4wswgkKpO": leadSource,
-            "first_name": values.firstName,
-            "last_name": values.lastName,
-            "phone": values.mobile,
+          locationId: LOCATION_ID,
+          formData: {
+            source: leadSource,
+            SFTeiS6O27c4wswgkKpO: leadSource,
+            first_name: values.firstName,
+            last_name: values.lastName,
+            phone: values.mobile,
             // "date_of_birth": values.dateOfBirth,
-            "fkfj7vuLYWIBsAIfIxGk": values.howDidYouHear && values.howDidYouHear.trim() !== ""
-              ? values.howDidYouHear.trim()
-              : "Google",
-            "KkQF5jDsZwdYIWVY7AYf": values.appointmentNotes,
-            "terms_and_conditions": "I agree to my personal data being collected and confirm I want to receive SMS/Email messages from Dr Furlan and Dentique Dental Spa using the details provided (frequency varies / data rates may apply).",
-            "email": values.email,
-            [CUSTOM_FIELD_IDS.REASON_FOR_VISIT]: values.reasonForVisitDetail,
+            fkfj7vuLYWIBsAIfIxGk:
+              values.howDidYouHear && values.howDidYouHear.trim() !== ""
+                ? values.howDidYouHear.trim()
+                : "Google",
+            KkQF5jDsZwdYIWVY7AYf: values.appointmentNotes,
+            [CUSTOM_FIELD_IDS.MESSAGE]: values.appointmentNotes,
+            terms_and_conditions:
+              "I agree to my personal data being collected and confirm I want to receive SMS/Email messages from Dr Furlan and Dentique Dental Spa using the details provided (frequency varies / data rates may apply).",
+            email: values.email,
+            [CUSTOM_FIELD_IDS.LEAD_SOURCE]: leadSource,
+            [CUSTOM_FIELD_IDS.LEAD_MEDIUM]: leadMedum,
             [CUSTOM_FIELD_IDS.CONTACT_DATE]: formSubmissionUS,
             [CUSTOM_FIELD_IDS.ORIGINAL_START_DATE]: formSubmissionUS,
             [CUSTOM_FIELD_IDS.LAST_APPOINTMENT_DATE]: appointmentDateTimeUS,
@@ -721,39 +779,60 @@ const AppointmentFormV2: React.FC = () => {
             [CUSTOM_FIELD_IDS.REFERRAL_SOURCE]: referralSource,
             [CUSTOM_FIELD_IDS.DATE_SUBMITTED]: formSubmissionUS,
             [CUSTOM_FIELD_IDS.PATIENT_TYPE]: values.patientType,
-            [CUSTOM_FIELD_IDS.VISIT_TYPE]: VISIT_TYPE_PICKLIST_MAPPING[values.reasonForVisit] || values.reasonForVisit,
+            [CUSTOM_FIELD_IDS.VISIT_TYPE_NEW]:
+              VISIT_TYPE_NEW_MAPPING[values.patientType] ||
+              values.patientType,
+            [CUSTOM_FIELD_IDS.VISIT_TYPE]:
+              VISIT_TYPE_OLD_MAPPING[values.reasonForVisit] ||
+              values.reasonForVisit,
             [CUSTOM_FIELD_IDS.PROVIDER]: values.provider,
             [CUSTOM_FIELD_IDS.APPOINTMENT_DATE]: visitDateUS,
             [CUSTOM_FIELD_IDS.MEDIUM]: medium,
             [CUSTOM_FIELD_IDS.LAST_FORM_SUBMISSION_DATE]: formSubmissionUS,
             [CUSTOM_FIELD_IDS.PROGRAM]: DEFAULT_FIELD_VALUES.PROGRAM,
             [CUSTOM_FIELD_IDS.STAGE]: DEFAULT_FIELD_VALUES.STAGE,
-            [CUSTOM_FIELD_IDS.MEDIUM_LOCKED]: DEFAULT_FIELD_VALUES.MEDIUM_LOCKED,
+            [CUSTOM_FIELD_IDS.MEDIUM_LOCKED]:
+              DEFAULT_FIELD_VALUES.MEDIUM_LOCKED,
             [CUSTOM_FIELD_IDS.DATE_ENTERED]: formSubmissionUS,
-            [CUSTOM_FIELD_IDS.BOOKING_MEDIUM]: DEFAULT_FIELD_VALUES.BOOKING_MEDIUM,
-            [CUSTOM_FIELD_IDS.LATEST_APPOINTMENT_DATETIME]: formattedAppointmentDateTime,
-            [CUSTOM_FIELD_IDS.ACTION_LOCKED]: DEFAULT_FIELD_VALUES.ACTION_LOCKED,
-            [CUSTOM_FIELD_IDS.ORIGIN_LOCKED]: DEFAULT_FIELD_VALUES.ORIGIN_LOCKED,
-            [CUSTOM_FIELD_IDS.PRIMARY_MARKETING_PROGRAM_LOCKED]: DEFAULT_FIELD_VALUES.PRIMARY_MARKETING_PROGRAM_LOCKED,
-            [CUSTOM_FIELD_IDS.CHANNEL_LOCKED]: DEFAULT_FIELD_VALUES.CHANNEL_LOCKED,
-            [CUSTOM_FIELD_IDS.AQUISITION_SOURCE_LOCKED]: DEFAULT_FIELD_VALUES.AQUISITION_SOURCE_LOCKED,
-            "formId": FORM_ID,
-            "location_id": LOCATION_ID,
-            "sessionId": sessionId,
-            "eventData": {
-              "source": "direct",
-              "referrer": "",
-              "keyword": "",
-              "adSource": "",
-              "url_params": {},
-              "page": {
-                "url": "https://links.ezmarketer.com/booking/dentique-dental-spa",
-                "title": "Dentique Dental Spa"
+            [CUSTOM_FIELD_IDS.BOOKING_MEDIUM]:
+              DEFAULT_FIELD_VALUES.BOOKING_MEDIUM,
+            [CUSTOM_FIELD_IDS.LATEST_APPOINTMENT_DATETIME]:
+              formattedAppointmentDateTime,
+            [CUSTOM_FIELD_IDS.ACTION_LOCKED]:
+              DEFAULT_FIELD_VALUES.ACTION_LOCKED,
+            [CUSTOM_FIELD_IDS.ORIGIN_LOCKED]:
+              DEFAULT_FIELD_VALUES.ORIGIN_LOCKED,
+            [CUSTOM_FIELD_IDS.PRIMARY_MARKETING_PROGRAM_LOCKED]:
+              DEFAULT_FIELD_VALUES.PRIMARY_MARKETING_PROGRAM_LOCKED,
+            [CUSTOM_FIELD_IDS.CHANNEL_LOCKED]:
+              DEFAULT_FIELD_VALUES.CHANNEL_LOCKED,
+            [CUSTOM_FIELD_IDS.AQUISITION_SOURCE_LOCKED]:
+              DEFAULT_FIELD_VALUES.AQUISITION_SOURCE_LOCKED,
+            [CUSTOM_FIELD_IDS.BOOKING_PAGE]: pageName,
+            [CUSTOM_FIELD_IDS.REASON_FOR_VISIT]:
+              REASON_FOR_VISIT_TO_GHL_MAPPING[values.reasonForVisit] ||
+              values.reasonForVisit,
+            [CUSTOM_FIELD_IDS.REASON_FOR_APPOINTMENT]:
+              REASON_FOR_APPOINTMENT_TO_GHL_MAPPING[values.reasonForVisit] ||
+              values.reasonForVisit,
+            [CUSTOM_FIELD_IDS.APPOINTMENT_NOTES]: values.appointmentNotes,
+            formId: FORM_ID,
+            location_id: LOCATION_ID,
+            sessionId: sessionId,
+            eventData: {
+              source: "direct",
+              referrer: "",
+              keyword: "",
+              adSource: "",
+              url_params: {},
+              page: {
+                url: "https://links.ezmarketer.com/booking/dentique-dental-spa",
+                title: "Dentique Dental Spa",
               },
-              "timestamp": 1790771629618,
-              "campaign": "",
-              "contactSessionIds": {
-                "ids": [
+              timestamp: 1790771629618,
+              campaign: "",
+              contactSessionIds: {
+                ids: [
                   "2cb681a9-055c-4650-b982-9891f79fb09a",
                   "eea2c7d8-d5d0-4311-9334-36b9ff8ce1f2",
                   "d64f6379-fea7-4945-8b03-27b4275871a1",
@@ -775,57 +854,58 @@ const AppointmentFormV2: React.FC = () => {
                   "09bd0d1d-9574-4ae1-810a-5261fcbcb809",
                   "06f565dc-f5e8-4e12-a462-8c3ad387333f",
                   "3bfa9550-0f58-47d6-936e-58df20243443",
-                  "0fc060c8-8a01-4955-b4e5-d48c222a3e5d"
-                ]
+                  "0fc060c8-8a01-4955-b4e5-d48c222a3e5d",
+                ],
               },
-              "fbp": "",
-              "fbc": "",
-              "type": "page-visit",
-              "parentId": LOCATION_ID,
-              "pageVisitType": "calendar",
-              "domain": "links.ezmarketer.com",
-              "version": "v3",
-              "parentName": "Dentique Dental Spa",
-              "fingerprint": null,
-              "documentURL": "https://links.ezmarketer.com/booking/dentique-dental-spa",
-              "gaClientId": "GA1.2.11429352.1775667637",
-              "fbEventId": "b2c2f124-a9c5-4fed-bee6-ed512b964ef1",
-              "medium": "calendar",
-              "mediumId": LOCATION_ID
+              fbp: "",
+              fbc: "",
+              type: "page-visit",
+              parentId: LOCATION_ID,
+              pageVisitType: "calendar",
+              domain: "links.ezmarketer.com",
+              version: "v3",
+              parentName: "Dentique Dental Spa",
+              fingerprint: null,
+              documentURL:
+                "https://links.ezmarketer.com/booking/dentique-dental-spa",
+              gaClientId: "GA1.2.11429352.1775667637",
+              fbEventId: "b2c2f124-a9c5-4fed-bee6-ed512b964ef1",
+              medium: "calendar",
+              mediumId: LOCATION_ID,
             },
-            "Timezone": BOOKING_TIMEZONE,
-            "paymentContactId": {},
-            "timeSpent": 27.487,
-            "internalSource": {
-              "type": "calendar",
-              "id": LOCATION_ID
+            Timezone: BOOKING_TIMEZONE,
+            paymentContactId: {},
+            timeSpent: 27.487,
+            internalSource: {
+              type: "calendar",
+              id: LOCATION_ID,
             },
-            "formAction": {
-              "actionType": "1",
-              "redirectUrl": "https://drfurlan.smiledocs.com.au/thank-you",
-              "thankyouText": "<p><strong>Thank you for registering for our Bridal Show promotional offers and Tooth Whitening raffle!</strong></p><p></p><p>If you also registered for the Smile Deals® offers on Invisalign, Check Up &amp; Clean or Zoom Whitening, check your inbox for a separate email containing your voucher(s) along with instructions on how to redeem them. My staff will call to schedule your appointment or you may <a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://links.ezmarketer.com/widget/bookings/bridal-expo-fsa\">book your appointment online</a> now.</p><p></p><p>If you have any questions, feel free to call our office.</p><p></p><p>We look forward to seeing you soon,</p><p></p><p>Dr. Camelia Furlan</p><p>Dental Surgeon</p><p></p><p>P.S. Raffle winner will be notified by SMS or phone. If you would like o schedule a FEE Smile Assessment appointment with Dr. Furlan where you can sit down with her to discuss your Smile Makeover goals, <a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://links.ezmarketer.com/widget/bookings/bridal-expo-fsa\">click here</a> now.</p>"
-
-            }
+            formAction: {
+              actionType: "1",
+              redirectUrl: "https://drfurlan.smiledocs.com.au/thank-you",
+              thankyouText:
+                '<p><strong>Thank you for registering for our Bridal Show promotional offers and Tooth Whitening raffle!</strong></p><p></p><p>If you also registered for the Smile Deals® offers on Invisalign, Check Up &amp; Clean or Zoom Whitening, check your inbox for a separate email containing your voucher(s) along with instructions on how to redeem them. My staff will call to schedule your appointment or you may <a target="_blank" rel="noopener noreferrer nofollow" href="https://links.ezmarketer.com/widget/bookings/bridal-expo-fsa">book your appointment online</a> now.</p><p></p><p>If you have any questions, feel free to call our office.</p><p></p><p>We look forward to seeing you soon,</p><p></p><p>Dr. Camelia Furlan</p><p>Dental Surgeon</p><p></p><p>P.S. Raffle winner will be notified by SMS or phone. If you would like o schedule a FEE Smile Assessment appointment with Dr. Furlan where you can sit down with her to discuss your Smile Makeover goals, <a target="_blank" rel="noopener noreferrer nofollow" href="https://links.ezmarketer.com/widget/bookings/bridal-expo-fsa">click here</a> now.</p>',
+            },
           },
-          "formId": FORM_ID,
-          "source": "booking_widget",
-          "selectedSlotInfo": {
-            "services": [
+          formId: FORM_ID,
+          source: "booking_widget",
+          selectedSlotInfo: {
+            services: [
               {
-                "id": formData.serviceId,
-                "position": 0,
-                "staffId": formData.staffId
-              }
+                id: formData.serviceId,
+                position: 0,
+                staffId: formData.staffId,
+              },
             ],
-            "serviceLocationId": BOOKING_LOCATION_ID,
-            "subAccountId": LOCATION_ID,
-            "timezone": BOOKING_TIMEZONE,
-            "skipSchedulingNotice": false,
-            "startDate": slotStart,
-            "endDate": slotEnd
+            serviceLocationId: BOOKING_LOCATION_ID,
+            subAccountId: LOCATION_ID,
+            timezone: BOOKING_TIMEZONE,
+            skipSchedulingNotice: false,
+            startDate: slotStart,
+            endDate: slotEnd,
           },
-          "analyticsSessionId": "8024d868-3f2d-4320-b35f-512b1a0ce294"
-        }
+          analyticsSessionId: "8024d868-3f2d-4320-b35f-512b1a0ce294",
+        };
         const res = await initiateBooking(bookingPayload, BOOKING_TIMEZONE);
         const serviceBookingId = res?.serviceBookingId;
         if (!serviceBookingId) {
@@ -867,7 +947,9 @@ const AppointmentFormV2: React.FC = () => {
 
           // Determine booking source based on website type
           const bookingSourceValue = "Website Booking";
-          const brandValues = (detectedBrand && BRAND_FIELD_VALUES[detectedBrand]) || BRAND_FIELD_VALUES["smile-docs"];
+          const brandValues =
+            (detectedBrand && BRAND_FIELD_VALUES[detectedBrand]) ||
+            BRAND_FIELD_VALUES["smile-docs"];
           // const primaryMarketingProgramValue = brandValues.PRIMARY_MARKETING_PROGRAM_LOCKED;
           const acquisitionSourceValue = brandValues.AQUISITION_SOURCE_LOCKED;
 
@@ -880,6 +962,11 @@ const AppointmentFormV2: React.FC = () => {
             {
               id: CUSTOM_FIELD_IDS.APPOINTMENT_NOTES,
               key: "contact.appointment_notes",
+              field_value: values.appointmentNotes,
+            },
+            {
+              id: CUSTOM_FIELD_IDS.MESSAGE,
+              key: "contact.message",
               field_value: values.appointmentNotes,
             },
             {
@@ -993,13 +1080,6 @@ const AppointmentFormV2: React.FC = () => {
               key: "contact.acquisition_source",
               field_value: acquisitionSourceValue,
             },
-            {
-              id: CUSTOM_FIELD_IDS.VISIT_TYPE,
-              key: "contact.visit_type",
-              field_value:
-                VISIT_TYPE_PICKLIST_MAPPING[values.reasonForVisit] ||
-                "Other Service",
-            },
             // { id: CUSTOM_FIELD_IDS.LOCATION, key: "contact.location", field_value: "" },
             {
               id: CUSTOM_FIELD_IDS.PATIENT_TYPE,
@@ -1057,7 +1137,7 @@ const AppointmentFormV2: React.FC = () => {
               id: CUSTOM_FIELD_IDS.SERVICE_OLD,
               key: "contact.service",
               field_value:
-                SERVICE_OF_INTEREST_MAP[values.reasonForVisit] || "N/A",
+                SERVICE_OLD_MAP[values.reasonForVisit] || "N/A",
             },
             {
               id: CUSTOM_FIELD_IDS.HOW_DID_YOU_FIND_US,
@@ -1112,7 +1192,16 @@ const AppointmentFormV2: React.FC = () => {
             {
               id: CUSTOM_FIELD_IDS.NEW_OR_CURRENT_PATIENT,
               key: "contact.new_or_current_patient",
-              field_value: values.patientType,
+              field_value:
+                NEW_OR_CURRENT_PATIENT_MAPPING[values.patientType] ||
+                values.patientType,
+            },
+            {
+              id: CUSTOM_FIELD_IDS.VISIT_TYPE_NEW,
+              key: "contact.visit_type_new",
+              field_value:
+                VISIT_TYPE_NEW_MAPPING[values.patientType] ||
+                values.patientType,
             },
             // { id: CUSTOM_FIELD_IDS.OFFICE, key: "contact.office", field_value: values.location },
             {
@@ -1133,7 +1222,10 @@ const AppointmentFormV2: React.FC = () => {
             {
               id: CUSTOM_FIELD_IDS.REASON_FOR_APPOINTMENT,
               key: "contact.reason_for_appointment",
-              field_value: values.reasonForVisit || "",
+              field_value:
+                REASON_FOR_APPOINTMENT_TO_GHL_MAPPING[values.reasonForVisit] ||
+                values.reasonForVisit ||
+                "",
             },
           ];
 
@@ -1147,26 +1239,11 @@ const AppointmentFormV2: React.FC = () => {
 
           const contactData = {
             customFields,
-            tags: [
-              detectedBrand === "dentique"
-                ? "Dentique Dental Spa website booking"
-                : detectedBrand === "smile-docs"
-                  ? "Smile Docs website booking" : detectedBrand === "SDL" ? "Smile Docs Landing website booking"
-                    : "Smile Deals website booking",
-              brandName
-            ],
+            tags: [leadSource, brandName],
+            // date_of_birth: values.dateOfBirth,
             source: leadSource,
             type: values.patientType,
           };
-
-          // Add reason for visit detail to custom fields
-          if (values.reasonForVisitDetail) {
-            contactData.customFields.push({
-              id: CUSTOM_FIELD_IDS.REASON_FOR_VISIT,
-              key: "contact.reason_for_visit",
-              field_value: values.reasonForVisitDetail,
-            });
-          }
 
           await updateContact(contactData, res?.contact?.id);
 
@@ -1178,17 +1255,20 @@ const AppointmentFormV2: React.FC = () => {
           // Create a formatted note string instead of sending an object
           // Format dates consistently
           const formattedDateOfBirth = values.dateOfBirth
-            ? moment(values.dateOfBirth, "MM/DD/YYYY").format("MMMM, DD, YYYY")
+            ? moment(values.dateOfBirth, "DD/MM/YYYY").format("DD MMMM YYYY")
             : values.dateOfBirth;
+          const formattedAppointmentDateTime = appointmentDateTimeUS
+            ? moment(appointmentDateTimeUS).format("DD/MM/YYYY")
+            : appointmentDateTimeUS;
+
           const formattedFormSubmissionDate = formSubmissionUS
-            ? moment(formSubmissionUS).format("MMMM, DD, YYYY hh:mm A")
+            ? moment(formSubmissionUS).format("DD/MM/YYYY")
             : formSubmissionUS;
 
           const noteBody = `Appointment Details:
-  - Type of Visit: ${values.reasonForVisit}
-  - Reason for Visit: ${values.reasonForVisitDetail || "N/A"}
+  - Reason for Appointment: ${values.reasonForVisit}
   - Provider: ${values.provider}
-  - Date: ${appointmentMoment.format("MMMM, DD, YYYY")}
+  - Date: ${appointmentMoment.format("DD, MMMM, YYYY")}
   - Time: ${appointmentMoment.format("hh:mm A")}
   - Patient Type: ${values.patientType}
   - Name: ${values.firstName} ${values.lastName}
@@ -1219,7 +1299,8 @@ const AppointmentFormV2: React.FC = () => {
         resetForm();
         resetFormState();
         loadServices();
-        loadCustomFields();
+
+        window.location.href = "https://drfurlan.smiledocs.com.au/thank-you";
 
         return { success: true };
       } catch (err) {
@@ -1242,12 +1323,12 @@ const AppointmentFormV2: React.FC = () => {
       }
     },
   });
-  console.log("🚀 ~ AppointmentFormV2 ~ formik:", formik)
+  console.log("🚀 ~ AppointmentFormV2 ~ formik:", formik);
 
   // Sync dateOfBirth state with formik values
   useEffect(() => {
     if (formik.values.dateOfBirth) {
-      const date = moment(formik.values.dateOfBirth, "MM/DD/YYYY", true);
+      const date = moment(formik.values.dateOfBirth, "DD/MM/YYYY", true);
       if (date.isValid()) {
         const dateObj = date.toDate();
         if (!dateOfBirth || dateOfBirth.getTime() !== dateObj.getTime()) {
@@ -1287,12 +1368,85 @@ const AppointmentFormV2: React.FC = () => {
     );
   };
 
-  const handleProviderSelect = async (staff: any) => {
+  const handleProviderSelect = async (staff: any, preserveMonth = false) => {
     setFormData((prev) => ({ ...prev, staffId: staff?.id || "" }));
     await formik.setFieldValue("provider", getStaffName(staff) || "", true);
     clearDateTimeSelection();
-    setCalendarMonth(normalizeMonth(new Date()));
+    if (!preserveMonth) {
+      setCalendarMonth(normalizeMonth(new Date()));
+    }
     setCalendarKey((k) => k + 1);
+  };
+
+  // "First Available Provider" is resolved by asking the availability API for
+  // every provider of the selected service and taking the first one that
+  // actually has open slots. The real provider name is then used everywhere.
+  const handleFirstAvailableSelect = async (providers: any[]) => {
+    if (!providers.length || !formData.serviceId || !formData.locationId) return;
+
+    setIsFindingFirstAvailable(true);
+    try {
+      const startOfRange = new Date(
+        calendarMonth.getFullYear(),
+        calendarMonth.getMonth(),
+        1,
+      );
+      startOfRange.setHours(0, 0, 0, 0);
+      const endOfRange = new Date(
+        calendarMonth.getFullYear(),
+        calendarMonth.getMonth() + 1,
+        0,
+        23,
+        59,
+        59,
+        999,
+      );
+
+      const availabilityByProvider = await Promise.all(
+        providers.map(async (provider: any) => {
+          try {
+            const data = await fetchBookingAvailability({
+              services: [
+                { id: formData.serviceId, position: 0, staffId: provider.id },
+              ],
+              serviceLocationId: formData.locationId,
+              subAccountId: LOCATION_ID,
+              timezone: BOOKING_TIMEZONE,
+              skipSchedulingNotice: false,
+              startDate: startOfRange.toISOString(),
+              endDate: endOfRange.toISOString(),
+            });
+            return { provider, hasSlots: (data?.slots || []).length > 0 };
+          } catch {
+            return { provider, hasSlots: false };
+          }
+        }),
+      );
+
+      // Keep provider priority order (the list is already sorted) and select
+      // the first provider with real availability.
+      const firstWithSlots = availabilityByProvider.find(
+        (entry) => entry.hasSlots,
+      )?.provider;
+
+      if (firstWithSlots) {
+        await handleProviderSelect(firstWithSlots, true);
+      } else {
+        toast.error(
+          "No providers have availability in this month. Please try another month.",
+          {
+            position: "top-center",
+            style: {
+              fontSize: "14px",
+              padding: "7px 12px",
+              borderRadius: "7px",
+            },
+          },
+        );
+      }
+    } finally {
+      setIsFindingFirstAvailable(false);
+    }
   };
 
   const clearDateTimeSelection = () => {
@@ -1322,25 +1476,24 @@ const AppointmentFormV2: React.FC = () => {
 
     // Reset error state
     setError(null);
-    setReasonForVisitOptions([]);
   };
 
   const loadServices = async () => {
     try {
       setLoading((prev) => ({ ...prev, services: true }));
       const data = await fetchBookingOptions(LOCATION_ID);
-
-      // Filter services to only include Appointment Book category
-      const appointmentBookServices = data.services.filter(
-        (service: any) => service.serviceCategoryId === APPOINTMENT_BOOK_CATEGORY_ID
+      // Filter services to include all relevant categories
+      const filteredServices = data.services.filter(
+        (service: any) =>
+          SERVICE_CATEGORY_IDS.includes(service.serviceCategoryId)
       );
 
-      setServices(appointmentBookServices);
+      setServices(filteredServices);
 
       // Extract unique staff IDs from filtered services
       const staffIds = Array.from(
         new Set(
-          appointmentBookServices.flatMap((service: any) =>
+          filteredServices.flatMap((service: any) =>
             (service.staff || []).map((staff: any) => staff.id),
           ),
         ),
@@ -1352,7 +1505,6 @@ const AppointmentFormV2: React.FC = () => {
         setStaff(staffData.users || []);
       } else {
         setStaff([]);
-
       }
     } catch (error) {
       console.error("Failed to load services:", error);
@@ -1364,7 +1516,6 @@ const AppointmentFormV2: React.FC = () => {
 
   useEffect(() => {
     loadServices();
-    loadCustomFields();
     window.addEventListener("remountReactApp", loadServices);
     if (typeof window !== "undefined" && (window as any).jQuery) {
       (window as any).jQuery(window).on("remountReactApp", loadServices);
@@ -1377,40 +1528,6 @@ const AppointmentFormV2: React.FC = () => {
     };
   }, []);
 
-  // Load custom field options from GHL
-  const loadCustomFields = async () => {
-    try {
-      const customFieldsData = await getCustomFields(LOCATION_ID);
-      const reasonForVisitField = customFieldsData.find(
-        (field: any) => field.fieldKey === "contact.reason_for_visit"
-      );
-      if (reasonForVisitField?.picklistOptions) {
-        setReasonForVisitOptions(reasonForVisitField.picklistOptions);
-      }
-    } catch (error) {
-      console.error("Failed to load custom fields:", error);
-      // Set default options if API call fails
-      setReasonForVisitOptions([
-        "------- POPULAR REASONS -------",
-        "Dental Emergency (pain, trauma, other)",
-        "General Dental Concern (fillings, gum issues, other)",
-        "Dental Check Up & Cleaning",
-        "Cosmetics / Smile Makeover Consultation",
-        "Dental Implants Consultation",
-        "Invisalign Consultation",
-        "Teeth Whitening (in office or home)",
-        "Porcelain Veneers / Crowns",
-        "Options for Treatment",
-        "------- COMMON REASONS --------",
-        "Treatment Follow-Up",
-        "Tooth Extraction / Wisdom Teeth",
-        "Gum / Periodontal Treatment",
-        "Snoring / Sleep Apnea",
-        "TMJ / Jaw Pain",
-        "Bad Breath (Halitosis) Treatment"
-      ]);
-    }
-  };
 
   const getStaffName = (staff: any): string => {
     if (!staff) return "";
@@ -1458,7 +1575,6 @@ const AppointmentFormV2: React.FC = () => {
 
   const loadAvailability = async () => {
     if (!formData.serviceId || !formData.staffId || !formData.locationId) {
-
       return;
     }
     setLoading((prev) => ({ ...prev, availability: true }));
@@ -1662,7 +1778,7 @@ const AppointmentFormV2: React.FC = () => {
           found = true;
           break;
         }
-      } catch (err) { }
+      } catch (err) {}
     }
     if (!found) {
       const today = new Date();
@@ -1719,24 +1835,27 @@ const AppointmentFormV2: React.FC = () => {
     await formik.setFieldValue(name, value || "", true);
     formik.setFieldTouched(name, true, true);
 
-
-
     // Also update formData for availability API
     if (name === "reasonForVisit" && value) {
       // Auto-set patient type based on reason for visit
-      let autoPatientType = "";
-      if (value === "New Patient Visit") {
-        autoPatientType = "New Patient";
-      } else if (value === "Existing Patient Visit") {
-        autoPatientType = "Current Patient";
+      let autoPatientType = "New Patient";
+      if (
+        value.toLowerCase().includes("existing patient") ||
+        value.toLowerCase().includes("current patient")
+      ) {
+        autoPatientType = "Existing Patient";
       }
-      if (autoPatientType) {
-        await formik.setFieldValue("patientType", autoPatientType, false);
-      }
+      await formik.setFieldValue("patientType", autoPatientType, false);
 
-      // Find the service from the loaded services
-      const selectedService = services.find((s: any) => s.name === value);
-      const serviceId = selectedService?.id || "";
+      // Get service ID from DISPLAY_LABEL_TO_SERVICE_ID or dynamic services
+      const mappedApiName = SERVICE_LABEL_TO_API_NAME[value] || value;
+      let serviceId = DISPLAY_LABEL_TO_SERVICE_ID[value];
+      if (!serviceId) {
+        const found = services.find(
+          (s: any) => s.name === mappedApiName || s.name === value,
+        );
+        serviceId = found?.id || "";
+      }
 
       if (serviceId) {
         // Auto-set location since only one exists and reset provider selection
@@ -1756,7 +1875,6 @@ const AppointmentFormV2: React.FC = () => {
     } else if (name === "provider" && value) {
       // Find the provider by name from dynamic staff data
       const provider = staff.find((p) => p.name === value);
-
 
       // Validate that provider is available for selected service
       const selectedService = formik.values.reasonForVisit;
@@ -1780,7 +1898,7 @@ const AppointmentFormV2: React.FC = () => {
     }
   };
 
-  const brandColor = "#1EBDB9"
+  const brandColor = "#1EBDB9";
 
   return (
     <div
@@ -1820,8 +1938,23 @@ const AppointmentFormV2: React.FC = () => {
               >
                 Patient Information
               </h3>
-              {/* Type of Visit */}
-              <div className="md:!col-span-1" style={{ order: 8 }}>
+              {/* Patient Type */}
+              <div className="md:!col-span-1" style={{ order: 5 }}>
+                {renderDropdown({
+                  name: "patientType",
+                  value: formik.values.patientType,
+                  options: patientTypeOptions,
+                  placeholder: "Patient Type*",
+                  onChange: (val) =>
+                    handleOnchangeDropDown("patientType", val),
+                  error: formik.errors.patientType,
+                  touched: formik.touched.patientType,
+                  formik,
+                })}
+              </div>
+
+              {/* Reason for Appointment */}
+              <div className="md:!col-span-1" style={{ order: 7 }}>
                 {loading.services ? (
                   <div className="!text-[14px] !text-gray-500 !text-center !w-full !px-[12px] !py-[5px] md:!py-[7px] !border !rounded-[7px] !bg-white !font-inter !border-gray-300">
                     Loading services...
@@ -1830,19 +1963,8 @@ const AppointmentFormV2: React.FC = () => {
                   renderDropdown({
                     name: "reasonForVisit",
                     value: formik.values.reasonForVisit,
-                    options: services
-                      .map((s: any) => s.name)
-                      .sort((a, b) => {
-                        // Priority order: New Patient Visit first, Existing Patient Visit second, then alphabetical
-                        const priority = { "New Patient Visit": 0, "Existing Patient Visit": 1 };
-                        const priorityA = priority[a as keyof typeof priority] ?? 2;
-                        const priorityB = priority[b as keyof typeof priority] ?? 2;
-                        if (priorityA !== priorityB) {
-                          return priorityA - priorityB;
-                        }
-                        return a.localeCompare(b);
-                      }),
-                    placeholder: "Type of Visit*",
+                    options: REASON_FOR_APPOINTMENT_OPTIONS,
+                    placeholder: "Reason for Appointment*",
                     onChange: (val) =>
                       handleOnchangeDropDown("reasonForVisit", val),
                     error: formik.errors.reasonForVisit,
@@ -1853,22 +1975,29 @@ const AppointmentFormV2: React.FC = () => {
               </div>
 
               {/* Date of Birth */}
-              <div className="date-of-birth-wrapper !relative md:!col-span-1" style={{ order: 7 }}>
+              <div
+                className="date-of-birth-wrapper !relative md:!col-span-1"
+                style={{ order: 6 }}
+              >
                 <DatePicker
                   id="dateOfBirth"
                   name="dateOfBirth"
                   selected={dateOfBirth}
+                  // popperPlacement="bottom-start"
+                  popperProps={{ strategy: "fixed" }}
                   onChange={(date: Date | null) => {
                     setDateOfBirth(date);
                     const dateStr = date
-                      ? `${String(date.getMonth() + 1).padStart(2, "0")}/${String(date.getDate()).padStart(2, "0")}/${date.getFullYear()}`
+                      ? `${String(date.getDate()).padStart(2, "0")}/${String(date.getMonth() + 1).padStart(2, "0")}/${date.getFullYear()}`
                       : "";
                     formik.setFieldValue("dateOfBirth", dateStr);
                     if (formik.errors.dateOfBirth)
                       formik.setFieldError("dateOfBirth", "");
                   }}
                   onChangeRaw={(
-                    event?: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>,
+                    event?:
+                      | React.MouseEvent<HTMLElement>
+                      | React.KeyboardEvent<HTMLElement>,
                   ) => {
                     if (!event) return;
                     const input = event.target as HTMLInputElement;
@@ -1891,13 +2020,14 @@ const AppointmentFormV2: React.FC = () => {
                     }
                   }}
                   maxDate={new Date()}
-                  dateFormat="MM/dd/yyyy"
+                  dateFormat="dd/MM/yyyy"
                   placeholderText="Date of Birth*"
                   wrapperClassName="!w-full"
-                  className={`!w-full !px-[12px] !pr-[54px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px] text-font  !border !rounded-[5px] !bg-white !text-[#2E495C] !placeholder-[#2E495C] !focus:outline-none !focus:ring-1 !transition-colors ${formik.touched.dateOfBirth && formik.errors.dateOfBirth
-                    ? "!border-red-500 !focus:ring-red-500 !focus:border-red-500"
-                    : "!border-[#E5EDEF]  !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF] !hover:border-[#2E495C]/50"
-                    }`}
+                  className={`!w-full !px-[12px] !pr-[54px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px] text-font  !border !rounded-[5px] !bg-white !text-[#2E495C] !placeholder-[#2E495C] !focus:outline-none !focus:ring-1 !transition-colors ${
+                    formik.touched.dateOfBirth && formik.errors.dateOfBirth
+                      ? "!border-red-500 !focus:ring-red-500 !focus:border-red-500"
+                      : "!border-[#E5EDEF]  !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF] !hover:border-[#2E495C]/50"
+                  }`}
                   showYearDropdown
                   showMonthDropdown
                   dropdownMode="select"
@@ -1918,13 +2048,14 @@ const AppointmentFormV2: React.FC = () => {
                         type="button"
                         onClick={() => decreaseMonth()}
                         disabled={prevMonthButtonDisabled}
-                        className={`!cursor-pointer !flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[18px] md:!h-[18px] !rounded-full !transition !disabled:opacity-40 ${prevMonthButtonDisabled
-                          ? "!bg-gray-100"
-                          : "!bg-[#f0f4f8] !hover:bg-gray-200"
-                          }`}
+                        className={`!cursor-pointer !flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[18px] md:!h-[18px] !rounded-full !transition !disabled:opacity-40 ${
+                          prevMonthButtonDisabled
+                            ? "!bg-gray-100 !cursor-not-allowed"
+                            : "!bg-[#f0f4f8] !hover:bg-gray-200 !cursor-pointer"
+                        }`}
                         aria-label="Previous month"
                       >
-                        <ChevronLeft className="!text-[#2E495C]" />
+                        <ChevronLeft className="!text-[#999999]" />
                       </button>
                       <div className="!flex !items-center !space-x-2">
                         <select
@@ -1954,7 +2085,7 @@ const AppointmentFormV2: React.FC = () => {
                         <select
                           value={date.getFullYear()}
                           onChange={(e) => changeYear(Number(e.target.value))}
-                          className="!p-1 !outline-none !rounded !text-[#808080] !font-semibold"
+                          className="!p-1 !outline-none !rounded !text-[#2E495C] !font-semibold"
                         >
                           {Array.from(
                             { length: 100 },
@@ -1970,10 +2101,11 @@ const AppointmentFormV2: React.FC = () => {
                         type="button"
                         onClick={() => increaseMonth()}
                         disabled={nextMonthButtonDisabled}
-                        className={`!cursor-pointer !flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[18px] md:!h-[18px] !rounded-full !transition !disabled:opacity-40 ${nextMonthButtonDisabled
-                          ? "!bg-gray-100"
-                          : "!bg-[#f0f4f8] !hover:bg-gray-200"
-                          }`}
+                        className={`!flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[18px] md:!h-[18px] !rounded-full !transition !disabled:opacity-40 ${
+                          nextMonthButtonDisabled
+                            ? "!bg-gray-100 !cursor-not-allowed"
+                            : "!bg-[#f0f4f8] !hover:bg-gray-200 !cursor-pointer"
+                        }`}
                         aria-label="Next month"
                       >
                         <ChevronRight className="!text-[#999999]" />
@@ -2002,9 +2134,9 @@ const AppointmentFormV2: React.FC = () => {
                   className={`!w-full !px-[12px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px]  !border !rounded-[5px] !bg-white !text-[#2E495C] !placeholder-[#2E495C] !focus:outline-none !focus:ring-1 !transition-colors  text-font  ${formik.touched.firstName && formik.errors.firstName ? "!border-red-500 !focus:ring-red-500 !focus:border-red-500" : "!border-[#E5EDEF] !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF]"}`}
                   maxLength={30}
                   onInput={(e) =>
-                  ((e.target as HTMLInputElement).value = (
-                    e.target as HTMLInputElement
-                  ).value.replace(/[^a-zA-Z\s'-]/g, ""))
+                    ((e.target as HTMLInputElement).value = (
+                      e.target as HTMLInputElement
+                    ).value.replace(/[^a-zA-Z\s'-]/g, ""))
                   }
                 />
                 {formik.touched.firstName && formik.errors.firstName && (
@@ -2024,9 +2156,9 @@ const AppointmentFormV2: React.FC = () => {
                   className={`!w-full !px-[12px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px]  !border !rounded-[5px] !bg-white !text-[#2E495C]  !placeholder-[#2E495C] !focus:outline-none !focus:ring-1 !transition-colors  text-font  ${formik.touched.lastName && formik.errors.lastName ? "!border-red-500 !focus:ring-red-500 !focus:border-red-500" : "!border-[#E5EDEF] !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF]"}`}
                   maxLength={30}
                   onInput={(e) =>
-                  ((e.target as HTMLInputElement).value = (
-                    e.target as HTMLInputElement
-                  ).value.replace(/[^a-zA-Z\s'-]/g, ""))
+                    ((e.target as HTMLInputElement).value = (
+                      e.target as HTMLInputElement
+                    ).value.replace(/[^a-zA-Z\s'-]/g, ""))
                   }
                 />
                 {formik.touched.lastName && formik.errors.lastName && (
@@ -2051,20 +2183,28 @@ const AppointmentFormV2: React.FC = () => {
               </div>
 
               {/* Mobile */}
-              <div className="phone-input-wrapper md:!col-span-1" id="mobile" style={{ order: 4 }}>
+              <div
+                className="phone-input-wrapper md:!col-span-1"
+                id="mobile"
+                style={{ order: 4 }}
+              >
                 <PhoneInput
-                  defaultCountry="US"
-                  country={"us"}
-                  value={formik.values.mobile}
-                  onChange={(value) => formik.setFieldValue("mobile", value)}
-                  onBlur={() => formik.setFieldTouched("mobile", true)}
-                  placeholder="(201) 555-0123 *"
-                  className={`PhoneInput ${formik.touched.mobile && formik.errors.mobile ? "error" : ""
-                    } !w-full !border !rounded-[5px] !px-[12px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px] !text-[#2E495C] !placeholder-[#2E495C]
-                  ${formik.touched.mobile && formik.errors.mobile
+                defaultCountry={DEFAULT_PHONE_COUNTRY}
+                value={formik.values.mobile}
+                onChange={(value) => formik.setFieldValue("mobile", value)}
+                onCountryChange={(country) => {
+                  if (country) setPhoneCountry(country);
+                }}
+                onBlur={() => formik.setFieldTouched("mobile", true)}
+                placeholder={getPhonePlaceholder(phoneCountry)}
+                  className={`PhoneInput ${
+                    formik.touched.mobile && formik.errors.mobile ? "error" : ""
+                  } !w-full !border !rounded-[5px] !px-[12px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px] !text-[#2E495C] !placeholder-[#2E495C]
+                  ${
+                    formik.touched.mobile && formik.errors.mobile
                       ? "!border-red-500"
                       : "!border-[#E5EDEF]"
-                    }
+                  }
                   !focus:outline-none !focus:ring-2 !placeholder-text-color !focus:border-none !focus:ring-[#E5EDEF]  text-font !focus:border-[#E5EDEF]`}
                   limitMaxLength={true}
                   international={false}
@@ -2076,28 +2216,17 @@ const AppointmentFormV2: React.FC = () => {
 
               <h3
                 className="md:!col-span-2 !m-0 !block !text-[14px] md:!text-[16px] !mt-[10px] !font-inter !transform-none field-header !text-[#2E495C] !font-medium"
-                style={{ order: 5 }}
+                style={{ order: 6 }}
               >
                 Appointment Details
               </h3>
 
-              {/* Reason for Visit Detail */}
-              <div className="md:!col-span-1" style={{ order: 6 }}>
-                {renderDropdown({
-                  name: "reasonForVisitDetail",
-                  value: formik.values.reasonForVisitDetail,
-                  options: reasonForVisitOptions,
-                  placeholder: "Reason for Visit*",
-                  onChange: (val) =>
-                    handleOnchangeDropDown("reasonForVisitDetail", val),
-                  error: formik.errors.reasonForVisitDetail,
-                  touched: formik.touched.reasonForVisitDetail,
-                  formik,
-                })}
-              </div>
-
               {/* Provider */}
-              <div className="!relative md:!col-span-1" ref={setWrapperRef("provider")} style={{ order: 9 }}>
+              <div
+                className="!relative md:!col-span-1"
+                ref={setWrapperRef("provider")}
+                style={{ order: 8 }}
+              >
                 {loading.services ? (
                   <div className="!text-[14px] !text-gray-500 !text-center !w-full !px-[12px] !py-[5px] md:!py-[7px] !border !rounded-[7px] !bg-white !font-inter !border-gray-300">
                     Loading providers...
@@ -2111,35 +2240,16 @@ const AppointmentFormV2: React.FC = () => {
                       const selectedService = formik.values.reasonForVisit;
                       const allowedProviderIds =
                         getProvidersForService(selectedService);
-                      const availableProviders = dynamicServiceProviders.filter(
-                        (provider: any) =>
+                      const availableProviders = sortProvidersByPriority(
+                        dynamicServiceProviders.filter((provider: any) =>
                           allowedProviderIds.includes(provider.id),
+                        ),
                       );
-                      // --- ADD CUSTOM SORTING HERE ---
-                      const PROVIDER_PRIORITY = [
-                        "Dr. Camelia Furlan",
-                        "Dr Tashmita Dhiman",
-                        "Dr Andre Paceli"
-                      ];
-
-                      availableProviders.sort((a, b) => {
-                        const indexA = PROVIDER_PRIORITY.indexOf(a.name || "");
-                        const indexB = PROVIDER_PRIORITY.indexOf(b.name || "");
-                        // If both are in the priority list, sort by priority index
-                        if (indexA !== -1 && indexB !== -1) return indexA - indexB;
-                        // If only A is in the list, it comes first
-                        if (indexA !== -1) return -1;
-                        // If only B is in the list, it comes first
-                        if (indexB !== -1) return 1;
-                        // Fallback: sort alphabetically by name
-                        return (a.name || "").localeCompare(b.name || "");
-                      });
-                      // --------------------------------
 
                       const selectedProvider = formData.staffId
                         ? availableProviders.find(
-                          (staff: any) => staff.id === formData.staffId,
-                        )
+                            (staff: any) => staff.id === formData.staffId,
+                          )
                         : null;
                       const selectedProviderAvatar =
                         selectedProvider?.profilePhoto;
@@ -2153,13 +2263,15 @@ const AppointmentFormV2: React.FC = () => {
                             )
                           }
                           className={`!w-full !max-h-[36px]  md:!max-h-[41px] !px-[12px] !py-[5px] md:!py-[7px] !text-[14px] !border !rounded-[5px] md:!rounded-[7px] !focus:outline-none !focus:ring-1 !flex !items-center !justify-between !font-inter !transition-colors
-                              ${formik.touched.provider && formik.errors.provider
-                              ? "!bg-white !border-red-500 !focus:ring-red-500 !focus:border-red-500 !cursor-pointer"
-                              : "!bg-white !border-[#E5EDEF] !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF] !cursor-pointer"
-                            }`}
+                              ${
+                                formik.touched.provider &&
+                                formik.errors.provider
+                                  ? "!bg-white !border-red-500 !focus:ring-red-500 !focus:border-red-500 !cursor-pointer"
+                                  : "!bg-white !border-[#E5EDEF] !focus:ring-[#E5EDEF] !focus:border-[#E5EDEF] !cursor-pointer"
+                              }`}
                           title={
                             !formik.values.reasonForVisit
-                              ? 'Please choose "Type of Visit" first'
+                              ? 'Please choose "Reason for Appointment" first'
                               : ""
                           }
                         >
@@ -2167,24 +2279,32 @@ const AppointmentFormV2: React.FC = () => {
                             {selectedProviderAvatar && (
                               <img
                                 src={selectedProviderAvatar}
-                                alt={selectedProviderName || "Selected provider"}
+                                alt={
+                                  selectedProviderName || "Selected provider"
+                                }
                                 className="!w-[26px] md:!w-[32px] !rounded-full !object-cover !border !border-gray-200 !shadow !group-hover:border-[#253E69] flex-shrink-0"
                               />
                             )}
                             <span
-                              className={`!text-[14px] md:!text-[18px] text-font truncate !text-left flex-1 min-w-0 ${formik.values.provider || selectedProviderName
-                                ? "!text-[#2E495C]" : "!text-[#2E495C]"
-                                }`}
+                              className={`!text-[14px] md:!text-[18px] text-font truncate !text-left flex-1 min-w-0 ${
+                                formik.values.provider || selectedProviderName
+                                  ? "!text-[#2E495C]"
+                                  : "!text-[#2E495C]"
+                              }`}
                             >
-                              {formik.values.provider ||
-                                selectedProviderName ||
-                                "Choose a Provider*"}
+                              {isFindingFirstAvailable
+                                ? "Checking availability…"
+                                : formik.values.provider ||
+                                  selectedProviderName ||
+                                  "Choose a Provider*"}
                             </span>
                           </div>
                           <ChevronDown
-                            className={`!h-[14px] !w-[14px] md:!h-[18px] md:!w-[18px] flex-shrink-0 ${openDropdown === "provider" ? "!rotate-180" : ""} ${formik.values.provider || selectedProviderName
-                              ? "!text-[#2E495C]" : "!text-[#2E495C]"
-                              }`}
+                            className={`!h-[14px] !w-[14px] md:!h-[18px] md:!w-[18px] flex-shrink-0 ${openDropdown === "provider" ? "!rotate-180" : ""} ${
+                              formik.values.provider || selectedProviderName
+                                ? "!text-[#2E495C]"
+                                : "!text-[#2E495C]"
+                            }`}
                           />
                         </button>
                       );
@@ -2205,37 +2325,16 @@ const AppointmentFormV2: React.FC = () => {
                           const allowedProviderIds =
                             getProvidersForService(selectedService);
 
-                          const availableProviders =
+                          const availableProviders = sortProvidersByPriority(
                             dynamicServiceProviders.filter((provider: any) =>
                               allowedProviderIds.includes(provider.id),
-                            );
-
-                          // --- ADD CUSTOM SORTING HERE (FOR THE DROPDOWN LIST) ---
-                          const PROVIDER_PRIORITY = [
-                            "Dr. Camelia Furlan",
-                            "Dr Tashmita Dhiman",
-                            "Dr Andre Paceli"
-                          ];
-
-                          availableProviders.sort((a, b) => {
-                            const indexA = PROVIDER_PRIORITY.indexOf(a.name || "");
-                            const indexB = PROVIDER_PRIORITY.indexOf(b.name || "");
-                            // If both are in the priority list, sort by priority index
-                            if (indexA !== -1 && indexB !== -1) return indexA - indexB;
-                            // If only A is in the list, it comes first
-                            if (indexA !== -1) return -1;
-                            // If only B is in the list, it comes first
-                            if (indexB !== -1) return 1;
-                            // Fallback: sort alphabetically by name
-                            return (a.name || "").localeCompare(b.name || "");
-                          });
-                          // ---------------------------------------------------------
-
+                            ),
+                          );
 
                           if (missingReasonForVisit) {
                             return (
                               <div className="!px-[12px] sm:!px-[14px] !py-[5px] md:!py-[7px] !text-[15px] md:!text-[16px] !text-red-500 !text-center">
-                                Please choose "Type of Visit" first
+                                Please choose "Reason for Appointment" first
                               </div>
                             );
                           }
@@ -2248,25 +2347,40 @@ const AppointmentFormV2: React.FC = () => {
                             );
                           }
 
-                          return availableProviders.map((staff: any) => {
+                          const firstAvailable = availableProviders[0];
+                          // Show the "First Available Provider" shortcut only when
+                          // there is a real choice. With a single provider there is
+                          // nothing to choose, so list that provider directly.
+                          const providerEntries = [
+                            ...(firstAvailable && availableProviders.length > 1
+                              ? [{ id: "FIRST_AVAILABLE", name: FIRST_AVAILABLE_PROVIDER, isFirstAvailable: true }]
+                              : []),
+                            ...availableProviders,
+                          ];
+                          return providerEntries.map((staff: any) => {
                             const avatar = staff.profilePhoto;
-                            const staffDisplayName = staff.name || "Provider";
+                            const staffDisplayName = staff.isFirstAvailable ? FIRST_AVAILABLE_PROVIDER : staff.name || "Provider";
 
                             return (
                               <button
-                                key={staff.id}
+                                key={staff.isFirstAvailable ? "FIRST_AVAILABLE" : staff.id}
                                 type="button"
                                 onClick={() => {
-                                  handleProviderSelect(staff);
                                   setOpenDropdown(null);
+                                  if (staff.isFirstAvailable) {
+                                    void handleFirstAvailableSelect(availableProviders);
+                                  } else {
+                                    void handleProviderSelect(staff);
+                                  }
                                 }}
-                                className={`!w-full !max-h-[32px] md:!max-h-[48px] !px-[7px] md:!px-[14px] !py-[5px] md:!py-[10px] !flex !items-center !gap-[12px] !text-left  text-font  !transition-colors ${staffDisplayName === formik.values.provider
-                                  ? "!bg-[#253E69]/10 !border-l-2 !border-l-[#253E69]"
-                                  : "!hover:bg-[#f5f7fa]"
-                                  }`}
+                                className={`!w-full !max-h-[32px] md:!max-h-[48px] !px-[7px] md:!px-[14px] !py-[5px] md:!py-[10px] !flex !items-center !gap-[12px] !text-left  text-font  !transition-colors ${
+staffDisplayName === formik.values.provider
+  ? "!bg-[#253E69]/10 !border-l-2 !border-l-[#253E69]"
+  : "!hover:bg-[#f5f7fa]"
+                                }`}
                                 style={{ cursor: "pointer" }}
                               >
-                                <img
+                                {!staff.isFirstAvailable && (<img
                                   src={avatar}
                                   alt={staffDisplayName}
                                   className="!w-[28px] md:!w-[40px] !h-[28px] md:!h-[40px] !rounded-full !object-cover !border !border-gray-200 !shadow !group-hover:border-[#253E69]"
@@ -2275,7 +2389,7 @@ const AppointmentFormV2: React.FC = () => {
                                       e.currentTarget as HTMLImageElement
                                     ).style.visibility = "hidden";
                                   }}
-                                />
+                                />)}
 
                                 <span className="!text-[14px] !text-[#2E495C] !font-medium !font-inter  text-font ">
                                   {staffDisplayName}
@@ -2303,10 +2417,11 @@ const AppointmentFormV2: React.FC = () => {
                 {/* Calendar */}
                 <div className="w-full !h-full">
                   <div
-                    className={`!border !rounded-[5px]  !p-[5px] md:!p-[10px] md:!pt-[5px] !bg-white !relative !transition-colors !overflow-visible !h-full ${formik.touched.date && formik.errors.date
-                      ? "!border-red-500"
-                      : "!border-gray-300"
-                      }`}
+                    className={`!border !rounded-[5px]  !p-[5px] md:!p-[10px] md:!pt-[5px] !bg-white !relative !transition-colors !overflow-visible !h-full ${
+                      formik.touched.date && formik.errors.date
+                        ? "!border-red-500"
+                        : "!border-gray-300"
+                    }`}
                   >
                     <DatePicker
                       key={calendarKey}
@@ -2337,7 +2452,9 @@ const AppointmentFormV2: React.FC = () => {
                       }}
                       calendarClassName={`custom-calendar ${!isDateTimeEnabled ? "calendar-locked" : ""}`}
                       className="!w-full"
-                      formatWeekDay={(nameOfDay: string) => nameOfDay.slice(0, 3)}
+                      formatWeekDay={(nameOfDay: string) =>
+                        nameOfDay.slice(0, 3)
+                      }
                       renderCustomHeader={({
                         date,
                         decreaseMonth,
@@ -2350,10 +2467,11 @@ const AppointmentFormV2: React.FC = () => {
                             type="button"
                             onClick={() => decreaseMonth()}
                             disabled={prevMonthButtonDisabled}
-                            className={`!cursor-pointer !flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[20px] md:!h-[20px] !rounded-full !transition !disabled:opacity-40 ${prevMonthButtonDisabled
-                              ? "!bg-[#F3F4F6]"
-                              : "!bg-[#F3F4F6] !hover:bg-gray-200"
-                              }`}
+                            className={`!cursor-pointer !flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[20px] md:!h-[20px] !rounded-full !transition !disabled:opacity-40 ${
+                              prevMonthButtonDisabled
+                                ? "!bg-[#F3F4F6]"
+                                : "!bg-[#F3F4F6] !hover:bg-gray-200"
+                            }`}
                             aria-label="Previous month"
                           >
                             <ChevronLeft className="!text-[#999999]" />
@@ -2368,10 +2486,11 @@ const AppointmentFormV2: React.FC = () => {
                             type="button"
                             onClick={() => increaseMonth()}
                             disabled={nextMonthButtonDisabled}
-                            className={`!cursor-pointer !flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[20px] md:!h-[20px] !rounded-full !transition !disabled:opacity-40 ${nextMonthButtonDisabled
-                              ? "!bg-[#F3F4F6]"
-                              : "!bg-[#F3F4F6] !hover:bg-gray-200"
-                              }`}
+                            className={`!cursor-pointer !flex !items-center !justify-center !w-[15px] !h-[15px] md:!w-[20px] md:!h-[20px] !rounded-full !transition !disabled:opacity-40 ${
+                              nextMonthButtonDisabled
+                                ? "!bg-[#F3F4F6]"
+                                : "!bg-[#F3F4F6] !hover:bg-gray-200"
+                            }`}
                             aria-label="Next month"
                           >
                             <ChevronRight className="!text-[#999999]" />
@@ -2402,13 +2521,17 @@ const AppointmentFormV2: React.FC = () => {
                 </div>
 
                 {/* Time Slots */}
-                <div className={`!flex-1 !min-w-0 !h-full ${!selectedDate ? "hidden md:block" : ""}`}>
+                <div
+                  className={`!flex-1 !min-w-0 !h-full ${!selectedDate ? "hidden md:block" : ""}`}
+                >
                   <div
-                    className={`!rounded-[5px] !p-[4px] md:!p-[7px] lg:!h-full md:!border ${isDateTimeEnabled && selectedDate ? "!border" : ""
-                      } ${formik.touched.time && formik.errors.time
+                    className={`!rounded-[5px] !p-[4px] md:!p-[7px] lg:!h-full md:!border ${
+                      isDateTimeEnabled && selectedDate ? "!border" : ""
+                    } ${
+                      formik.touched.time && formik.errors.time
                         ? "!border-red-500"
                         : "!border-gray-200"
-                      }`}
+                    }`}
                   >
                     {!selectedDate && (
                       <div className="text-[#999999] text-center text-[12px] md:text-[16px] hidden md:flex w-full h-full justify-center items-center py-[20px] md:py-0">
@@ -2622,7 +2745,6 @@ const AppointmentFormV2: React.FC = () => {
                 </div>
               )}
 
-
               {/* optional fields, Consent Checkbox, and Submit Button grouped together */}
               <div className="!mt-[12px] md:!mt-[16px] !flex !flex-col !gap-[12px] md:!gap-[16px]">
                 {/* Appointment Notes */}
@@ -2647,14 +2769,17 @@ const AppointmentFormV2: React.FC = () => {
                     onChange={formik.handleChange}
                     onBlur={formik.handleBlur}
                     placeholder="How did you hear about us?"
-                    className={`!w-full !px-[12px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px] !border !rounded-[5px] !bg-white !text-[#2E495C] !placeholder-[#2E495C] !focus:outline-none !focus:ring-1 !transition-colors text-font ${formik.touched.howDidYouHear && formik.errors.howDidYouHear
-                      ? "!border-red-500 !focus:ring-red-500 !focus:border-red-500"
-                      : "!border-gray-300 !focus:ring-gray-300 !focus:border-gray-300"
-                      }`}
+                    className={`!w-full !px-[12px] !py-[5px] md:!py-[7px] !text-[14px] md:!text-[18px] !border !rounded-[5px] !bg-white !text-[#2E495C] !placeholder-[#2E495C] !focus:outline-none !focus:ring-1 !transition-colors text-font ${
+                      formik.touched.howDidYouHear &&
+                      formik.errors.howDidYouHear
+                        ? "!border-red-500 !focus:ring-red-500 !focus:border-red-500"
+                        : "!border-gray-300 !focus:ring-gray-300 !focus:border-gray-300"
+                    }`}
                   />
-                  {formik.touched.howDidYouHear && formik.errors.howDidYouHear && (
-                    <ErrorText text={formik.errors.howDidYouHear} />
-                  )}
+                  {formik.touched.howDidYouHear &&
+                    formik.errors.howDidYouHear && (
+                      <ErrorText text={formik.errors.howDidYouHear} />
+                    )}
                 </div>
 
                 {/* Consent Checkbox */}
@@ -2672,14 +2797,16 @@ const AppointmentFormV2: React.FC = () => {
                     htmlFor="termsAccepted"
                     className="!leading-snug !text-left !text-[10px] md:!text-[14px] !cursor-pointer !select-none !text-[#2E495C]"
                   >
-                    I agree that my personal data is collected and kept so that Dr.
-                    Furlan can send me reminders, offers and other communications by
-                    Email and SMS (frequency varies / data rates may apply).
+                    I agree that my personal data is collected and kept so that
+                    Dr. Furlan can send me reminders, offers and other
+                    communications by Email and SMS (frequency varies / data
+                    rates may apply).
                   </label>
                 </div>
-                {formik.touched.termsAccepted && formik.errors.termsAccepted && (
-                  <ErrorText text={formik.errors.termsAccepted} />
-                )}
+                {formik.touched.termsAccepted &&
+                  formik.errors.termsAccepted && (
+                    <ErrorText text={formik.errors.termsAccepted} />
+                  )}
 
                 {/* Submit Button */}
                 <div className="!flex !justify-center !mt-[12px]">
@@ -2697,12 +2824,15 @@ const AppointmentFormV2: React.FC = () => {
                         return;
                       }
                     }}
-                    className={`!text-center !cursor-pointer !w-fit !text-white text-font !py-[7px] md:!py-[10px] !px-[40px] md:!px-[48px] !rounded-[5px] !transition !duration-200 !shadow-md md:!mb-[14px] !mb-[10px] ${isSubmitting
-                      ? "!bg-gray-500 !cursor-not-allowed"
-                      : "!bg-[#2E495C] !text-[#FFFFFF] !hover:bg-[#17A8A4] !active:bg-[#14938F]"
-                      }`}
+                    className={`!text-center !cursor-pointer !w-fit !text-white text-font !py-[7px] md:!py-[10px] !px-[40px] md:!px-[48px] !rounded-[5px] !transition !duration-200 !shadow-md md:!mb-[14px] !mb-[10px] ${
+                      isSubmitting
+                        ? "!bg-gray-500 !cursor-not-allowed"
+                        : "!bg-[#2E495C] !text-[#FFFFFF] !hover:bg-[#17A8A4] !active:bg-[#14938F]"
+                    }`}
                   >
-                    {isSubmitting || formik.isSubmitting ? "Booking..." : "Book Now"}
+                    {isSubmitting || formik.isSubmitting
+                      ? "Booking..."
+                      : "Book Now"}
                   </button>
                 </div>
               </div>

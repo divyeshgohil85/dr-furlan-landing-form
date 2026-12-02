@@ -2,19 +2,36 @@ import axios from 'axios';
 import moment from 'moment-timezone';
 import { DENTIQUE_CONFIG } from './constants';
 
-// Get custom fields from GHL
 export const getCustomFields = async (locationId: string): Promise<any[]> => {
-  const response = await fetch(
-    `https://services.leadconnectorhq.com/locations/${locationId}/customFields`,
-    {
-      headers: {
-        'Authorization': `Bearer ${import.meta.env.VITE_DENTIQUE_GHL_API_KEY}`,
-        'Version': '2021-04-15'
+  try {
+    const { data } = await axios.get(
+      `https://services.leadconnectorhq.com/locations/${locationId}/customFields`,
+      {
+        headers: {
+          'Authorization': `Bearer ${import.meta.env.VITE_DENTIQUE_GHL_API_KEY}`,
+          'Version': '2021-04-15',
+        },
       }
+    );
+
+    // The GHL API returns { customFields: [...], traceId: "..." }
+    // Return just the array so callers can use .find() directly.
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.customFields)) return data.customFields;
+
+    console.warn('getCustomFields: unexpected response shape', data);
+    return [];
+  } catch (error) {
+    if (axios.isAxiosError(error)) {
+      console.error(
+        `getCustomFields: request failed [${error.response?.status ?? 'no-status'}]`,
+        error.response?.data ?? error.message
+      );
+    } else {
+      console.error('getCustomFields: request failed', error);
     }
-  );
-  if (!response.ok) throw new Error('Failed to fetch custom fields');
-  return await response.json();
+    return [];
+  }
 };
 
 // Add contact note

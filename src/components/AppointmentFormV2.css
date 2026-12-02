@@ -707,3 +707,28 @@ input:autofill {
 .booking-form-wrapper button span {
   color: #2E495C !important;
 }
+
+/* ========== Date of Birth popper — opaque background + top z-index ========== */
+/* The DOB picker renders in a portal; without an explicit background, the
+   appointment calendar's "unlock" overlay underneath bleeds through. */
+.date-of-birth-calendar-popper {
+  z-index: 9999 !important;
+  left: 5px !important;
+}
+
+.date-of-birth-calendar-popper .react-datepicker {
+  background-color: #ffffff !important;
+  border: 1px solid #d1d6dc !important;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12) !important;
+  border-radius: 6px !important;
+}
+
+.date-of-birth-calendar-popper .react-datepicker__month-container,
+.date-of-birth-calendar-popper .react-datepicker__header {
+  background-color: #ffffff !important;
+}
+
+/* Optional: add a small arrow pointer under the input (matches other pickers) */
+.date-of-birth-calendar-popper .react-datepicker__triangle {
+  display: none !important;
+}
